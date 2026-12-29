@@ -34,7 +34,7 @@ What works:
 - **Native dependencies**: `add --native gdal "cuda-toolkit 12.*"` solves conda-forge
   packages (and the Python itself) into `vivar-native.lock`, links them into `.venv` as a
   conda prefix that still works as a venv, and installs the PyPI packages into it. No
-  conda, no rattler: vivar reads the sharded repodata, decompresses zstd, solves and
+  conda, no rattler: vivar reads the sharded repodata, unpacks zstd and bzip2, solves and
   links on its own. Anaconda's commercial channels are refused unless policy says
   otherwise.
 
@@ -411,8 +411,7 @@ packed, not synced; uv, when it is there, locks its wheels (not under a locked i
 index, not from conda-forge.
 
 Not yet: `pack --target` of a native environment without `--standalone` (pack it where it
-is synced), and
-`.tar.bz2`-only packages (every current conda-forge build ships as `.conda`).
+is synced).
 
 ## Verifying an environment works on this machine
 
@@ -545,7 +544,7 @@ Layout:
 - `src/native.rs`, `src/resolve.rs`, `src/install.rs`, `src/index.rs`, `src/pep.rs`, `src/zip.rs`: the uv-free backend.
 - `src/publish.rs`: `publish`, the legacy upload API through curl.
 - `src/nativedeps.rs`, `src/condaindex.rs`, `src/condasolve.rs`, `src/condalink.rs`, `src/condaspec.rs`,
-  `src/zstd.rs`, `src/msgpack.rs`, `src/tar.rs`: native dependencies from conda channels.
+  `src/zstd.rs`, `src/bzip2.rs`, `src/msgpack.rs`, `src/tar.rs`: native dependencies from conda channels.
 - `src/bundle.rs`: `pack`/`unpack` portable bundles (shells out to `tar`).
 - `src/verify.rs` + `src/verify.py`: `verify`, a Python driver run by the env's own interpreter.
 - `tests/cli.rs`: end-to-end tests against the built binary.

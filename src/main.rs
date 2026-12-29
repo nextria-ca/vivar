@@ -1,6 +1,7 @@
 mod audit;
 mod backend;
 mod bundle;
+mod bzip2;
 mod condaindex;
 mod condalink;
 mod condasolve;

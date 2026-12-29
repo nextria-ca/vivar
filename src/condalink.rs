@@ -5,7 +5,7 @@
 //! prefix. The same records relocate a packed prefix on another machine.
 
 use crate::condaspec::Record;
-use crate::{dirs, json, sha256, tar, upgrade, zip, zstd};
+use crate::{bzip2, dirs, json, sha256, tar, upgrade, zip, zstd};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
@@ -123,22 +123,12 @@ struct Member {
     link: String,
 }
 
-/// Unpacks a `.conda` archive: the `info/` members and the package files.
+/// Unpacks a package: its `info/` members and its files. A `.conda` file is a
+/// zip of two tars; the older `.tar.bz2` is one tar of both.
 fn unpack(archive: &Path) -> Result<(Vec<Member>, Vec<Member>)> {
     let data = fs::read(archive)?;
-    let entries = zip::entries(&data)
-        .with_context(|| format!("{} is not a .conda archive", archive.display()))?;
-    let mut info = Vec::new();
-    let mut pkg = Vec::new();
-    for e in &entries {
-        let is_info = e.name.starts_with("info-") && e.name.ends_with(".tar.zst");
-        let is_pkg = e.name.starts_with("pkg-") && e.name.ends_with(".tar.zst");
-        if !is_info && !is_pkg {
-            continue;
-        }
-        let tar_bytes = zstd::decompress(&zip::read(&data, e)?)
-            .with_context(|| format!("decompressing {} in {}", e.name, archive.display()))?;
-        let members: Vec<Member> = tar::entries(&tar_bytes)?
+    let members = |tar_bytes: &[u8]| -> Result<Vec<Member>> {
+        Ok(tar::entries(tar_bytes)?
             .into_iter()
             .map(|t| Member {
                 path: t.name.trim_start_matches("./").to_owned(),
@@ -147,11 +137,32 @@ fn unpack(archive: &Path) -> Result<(Vec<Member>, Vec<Member>)> {
                 data: t.data.to_vec(),
                 link: t.link,
             })
-            .collect();
-        if is_info {
-            info.extend(members);
-        } else {
-            pkg.extend(members);
+            .collect())
+    };
+    let mut info = Vec::new();
+    let mut pkg = Vec::new();
+    if archive.to_string_lossy().ends_with(".tar.bz2") {
+        let tar_bytes = bzip2::decompress(&data)
+            .with_context(|| format!("decompressing {}", archive.display()))?;
+        (info, pkg) = members(&tar_bytes)?
+            .into_iter()
+            .partition(|m| m.path.starts_with("info/"));
+    } else {
+        let entries = zip::entries(&data)
+            .with_context(|| format!("{} is not a .conda archive", archive.display()))?;
+        for e in &entries {
+            let is_info = e.name.starts_with("info-") && e.name.ends_with(".tar.zst");
+            let is_pkg = e.name.starts_with("pkg-") && e.name.ends_with(".tar.zst");
+            if !is_info && !is_pkg {
+                continue;
+            }
+            let tar_bytes = zstd::decompress(&zip::read(&data, e)?)
+                .with_context(|| format!("decompressing {} in {}", e.name, archive.display()))?;
+            if is_info {
+                info.extend(members(&tar_bytes)?);
+            } else {
+                pkg.extend(members(&tar_bytes)?);
+            }
         }
     }
     if info.is_empty() {
@@ -296,8 +307,15 @@ fn link_stays_inside(at: &str, target: &str) -> bool {
 
 /// The destination of a package member inside the prefix: noarch python
 /// packages keep their files under `site-packages/` and `python-scripts/`.
-fn destination(path: &str, noarch_python: bool, layout: &PrefixLayout) -> Result<PathBuf> {
-    if noarch_python {
+/// Some packages also put licence texts in `info/`, under names others use
+/// too: a standalone folder, which refuses a clash, keeps them per package.
+fn destination(path: &str, record: &Record, layout: &PrefixLayout) -> Result<PathBuf> {
+    if layout.standalone {
+        if let Some(rest) = path.strip_prefix("info/") {
+            return Ok(layout.prefix.join("info").join(&record.name).join(rest));
+        }
+    }
+    if record.noarch.as_deref() == Some("python") {
         if let Some(rest) = path.strip_prefix("site-packages/") {
             return Ok(layout.site_packages()?.join(rest));
         }
@@ -360,7 +378,7 @@ pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Li
                 m.path
             );
         }
-        let dest = destination(&m.path, noarch_python, layout)?;
+        let dest = destination(&m.path, record, layout)?;
         match m.kind {
             tar::Kind::Dir => {
                 parent_inside(&dest)?;
@@ -401,7 +419,7 @@ pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Li
                 if !safe_relative(&m.link) {
                     bail!("{}: refusing hard link to {}", record.filename, m.link);
                 }
-                let source = destination(&m.link, noarch_python, layout)?;
+                let source = destination(&m.link, record, layout)?;
                 parent_inside(&dest)?;
                 let _ = fs::remove_file(&dest);
                 if fs::hard_link(&source, &dest).is_err() {
@@ -420,7 +438,7 @@ pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Li
             .find(|(p, _, text)| *p == m.path && (*text || !layout.windows))
             // A standalone folder does not know where it will live: its files
             // keep the placeholder rather than this machine's path.
-            .filter(|_| !layout.standalone);
+            .filter(|(_, placeholder, _)| !layout.standalone && !placeholder.is_empty());
         let mut bytes = m.data.clone();
         let mut mode = m.mode;
         if let Some((_, placeholder, text)) = holder {
@@ -782,6 +800,50 @@ mod tests {
         ));
         assert!(!is_c_runtime("other", "msvcp140.dll"));
         assert!(!safe_relative("a\\..\\..\\b") && safe_relative("Library/bin/a.dll"));
+    }
+
+    #[test]
+    fn licence_texts_are_kept_per_package_in_a_standalone_folder() {
+        let record = crate::condaindex::virtual_record("fonts", "1.0", "0", "noarch");
+        let mut layout = PrefixLayout {
+            prefix: PathBuf::from("env"),
+            windows: true,
+            python_mm: None,
+            standalone: true,
+        };
+        let at = |path: &str, layout: &PrefixLayout| {
+            let dest = destination(path, &record, layout).unwrap();
+            dest.to_string_lossy().replace('\\', "/")
+        };
+        assert_eq!(at("info/licenses/A", &layout), "env/info/fonts/licenses/A");
+        assert_eq!(at("Library/a.dll", &layout), "env/Library/a.dll");
+        layout.standalone = false;
+        assert_eq!(at("info/licenses/A", &layout), "env/info/licenses/A");
+    }
+
+    #[test]
+    fn reads_the_older_package_format() {
+        // A tar.bz2 of info/index.json ("{}") and Library/bin/a.txt ("hello").
+        const PACKAGE: &str =
+            "425a6839314159265359c76aa2ea000090ff80c98000204001f7800004a00077759e\
+         6a08082000721a53400d0068031a86209253d29b534c43218c9034683f69deb07401\
+         e3ed14a4845dc742f2b0785a6e22210c032d676fcdf791051181139b88c48334ba5c\
+         4877a4d906e6e12c4c283c0d8882db3ad87f6e9247aeec55139e1b28ade12a5630d4\
+         1101f8bb9229c284863b551750";
+        let bytes: Vec<u8> = (0..PACKAGE.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&PACKAGE[i..i + 2], 16).unwrap())
+            .collect();
+        let name = format!("vivar-old-{}-1.0-0.tar.bz2", std::process::id());
+        let archive = std::env::temp_dir().join(name);
+        fs::write(&archive, bytes).unwrap();
+        let (info, pkg) = unpack(&archive).unwrap();
+        fs::remove_file(&archive).unwrap();
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].path, "info/index.json");
+        assert_eq!(pkg.len(), 1);
+        assert_eq!(pkg[0].path, "Library/bin/a.txt");
+        assert_eq!(pkg[0].data, b"hello");
     }
 
     #[test]

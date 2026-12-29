@@ -1,5 +1,6 @@
 //! Solving conda match specs against a channel: newest first, one build per
-//! package, chronological backtracking. Virtual packages describe the
+//! package, going back from a conflict to the choices it came from. Virtual
+//! packages describe the
 //! machine; `constrains` entries bound packages that happen to be present.
 
 use crate::condaspec::{MatchSpec, Record};
@@ -46,6 +47,9 @@ struct Frame {
     candidates: Vec<Record>,
     next: usize,
     before: State,
+    /// Packages the failures met below this choice came from: only another
+    /// build of one of these can help.
+    conflict: BTreeSet<String>,
 }
 
 pub struct Solver<'a> {
@@ -58,6 +62,8 @@ pub struct Solver<'a> {
     /// The first dead end met: the explanation when nothing else works out
     /// either (a missing virtual package, a name no channel has).
     first_dead_end: Option<String>,
+    /// The project's own specs.
+    roots: Vec<MatchSpec>,
 }
 
 impl<'a> Solver<'a> {
@@ -69,6 +75,7 @@ impl<'a> Solver<'a> {
             upgrade_all: false,
             cache: BTreeMap::new(),
             first_dead_end: None,
+            roots: Vec::new(),
         }
     }
 
@@ -149,7 +156,13 @@ impl<'a> Solver<'a> {
             specs: BTreeMap::new(),
             pending: VecDeque::new(),
         };
+        self.roots = roots.to_vec();
         for r in roots {
+            state
+                .specs
+                .entry(r.name.clone())
+                .or_default()
+                .push(r.clone());
             state
                 .pending
                 .push_back(("the project".to_owned(), r.clone()));
@@ -164,17 +177,20 @@ impl<'a> Solver<'a> {
             let Some((from, spec)) = state.pending.pop_front() else {
                 break;
             };
-            state
-                .specs
-                .entry(spec.name.clone())
-                .or_default()
-                .push(spec.clone());
             if let Some(current) = state.assigned.iter().find(|r| r.name == spec.name) {
                 if spec.matches(current) {
                     continue;
                 }
                 // The chosen build no longer fits: try the next one.
-                state = self.backtrack(&mut frames, &spec.name, &from, &spec)?;
+                // Whatever was chosen with this spec has a part in it.
+                let mut conflict: BTreeSet<String> = state
+                    .assigned
+                    .iter()
+                    .filter(|r| format!("{} {}", r.name, r.version) == from)
+                    .map(|r| r.name.clone())
+                    .collect();
+                conflict.insert(spec.name.clone());
+                state = self.backtrack(&mut frames, conflict, &spec.name, &from, &spec)?;
                 continue;
             }
             let candidates = self.acceptable(&state, &spec.name)?;
@@ -187,7 +203,8 @@ impl<'a> Solver<'a> {
                     bail!("{why}");
                 }
                 self.first_dead_end.get_or_insert(why);
-                state = self.backtrack(&mut frames, &spec.name, &from, &spec)?;
+                let conflict = self.reasons(&state, &spec.name)?;
+                state = self.backtrack(&mut frames, conflict, &spec.name, &from, &spec)?;
                 continue;
             }
             let chosen = candidates[0].clone();
@@ -196,6 +213,7 @@ impl<'a> Solver<'a> {
                 candidates,
                 next: 1,
                 before: state.clone(),
+                conflict: BTreeSet::new(),
             });
             self.assign(&mut state, chosen)?;
         }
@@ -211,6 +229,12 @@ impl<'a> Solver<'a> {
         for d in &record.depends {
             let spec = MatchSpec::parse(d)
                 .with_context(|| format!("{} {}: dependency {d:?}", record.name, record.version))?;
+            // In force at once, so nothing chosen meanwhile goes against it.
+            state
+                .specs
+                .entry(spec.name.clone())
+                .or_default()
+                .push(spec.clone());
             state
                 .pending
                 .push_back((format!("{} {}", record.name, record.version), spec));
@@ -219,9 +243,67 @@ impl<'a> Solver<'a> {
         Ok(())
     }
 
+    /// A few chosen packages that together leave `name` without a build: one
+    /// that asks for it, and for every build that does not fit, one that
+    /// rules it out. The project's own specs always hold, so what they ask
+    /// for or rule out blames nobody.
+    fn reasons(&mut self, state: &State, name: &str) -> Result<BTreeSet<String>> {
+        let on_name = |specs: &[String]| -> Vec<MatchSpec> {
+            specs
+                .iter()
+                .filter_map(|d| MatchSpec::parse(d).ok())
+                .filter(|s| s.name == name)
+                .collect()
+        };
+        let wants: Vec<(&Record, Vec<MatchSpec>, Vec<MatchSpec>)> = state
+            .assigned
+            .iter()
+            .map(|r| (r, on_name(&r.depends), on_name(&r.constrains)))
+            .collect();
+        let roots: Vec<MatchSpec> = self
+            .roots
+            .iter()
+            .filter(|s| s.name == name)
+            .cloned()
+            .collect();
+        let mut out = BTreeSet::new();
+        if roots.is_empty() {
+            if let Some((r, ..)) = wants.iter().find(|(_, depends, _)| !depends.is_empty()) {
+                out.insert(r.name.clone());
+            }
+        }
+        for build in self.all_candidates(name)? {
+            if !roots.iter().all(|s| s.matches(&build)) {
+                continue;
+            }
+            let own: Vec<MatchSpec> = build
+                .constrains
+                .iter()
+                .filter_map(|c| MatchSpec::parse(c).ok())
+                .collect();
+            let rules_out =
+                |(r, depends, constrains): &&(&Record, Vec<MatchSpec>, Vec<MatchSpec>)| {
+                    !depends.iter().chain(constrains).all(|s| s.matches(&build))
+                        || own.iter().any(|s| s.name == r.name && !s.matches(r))
+                };
+            let mut against = wants.iter().filter(rules_out).map(|(r, ..)| &r.name);
+            let first = against.next();
+            if let Some(first) = first {
+                if !out.contains(first) && !against.any(|n| out.contains(n)) {
+                    out.insert(first.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Goes back to the latest choice that has a part in the conflict and
+    /// takes its next build. Choices with no part in it are undone without
+    /// trying their other builds, which would fail the same way.
     fn backtrack(
         &mut self,
         frames: &mut Vec<Frame>,
+        mut conflict: BTreeSet<String>,
         culprit: &str,
         from: &str,
         spec: &MatchSpec,
@@ -233,8 +315,19 @@ impl<'a> Solver<'a> {
                 }
                 bail!("no build of {culprit} satisfies every requirement; {from} needs `{spec}`");
             };
-            if frame.next >= frame.candidates.len() {
+            if !conflict.contains(&frame.name) {
                 frames.pop();
+                continue;
+            }
+            frame.conflict.append(&mut conflict);
+            conflict = frame.conflict.clone();
+            if frame.next >= frame.candidates.len() {
+                // None of its builds helps: blame passes to what asked for
+                // it and what limited the builds it had to choose from.
+                let (name, before) = (frame.name.clone(), frame.before.clone());
+                frames.pop();
+                conflict.extend(self.reasons(&before, &name)?);
+                conflict.remove(&name);
                 continue;
             }
             let record = frame.candidates[frame.next].clone();
@@ -420,6 +513,31 @@ mod tests {
         assert!(err.contains("no package named nothing"), "{err}");
         let err = solve(&provider, &["python >=4"]).unwrap_err().to_string();
         assert!(err.contains("newest available: 3.13.0"), "{err}");
+    }
+
+    #[test]
+    fn a_conflict_is_not_retried_with_every_build_of_unrelated_packages() {
+        let mut recs = vec![
+            rec("top", "2", "0", 0, &["shared >=2"]),
+            rec("top", "1", "0", 0, &["shared 1.*"]),
+            rec("last", "1", "0", 0, &["shared 1.*"]),
+            rec("shared", "1.5", "0", 0, &[]),
+            rec("shared", "2.5", "0", 0, &[]),
+        ];
+        let mut roots = vec!["top".to_owned()];
+        for i in 0..14 {
+            for v in ["1", "2", "3", "4"] {
+                recs.push(rec(&format!("filler{i}"), v, "0", 0, &[]));
+            }
+            roots.push(format!("filler{i}"));
+        }
+        roots.push("last".to_owned());
+        let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let got = solve(&Fixed(recs), &roots).unwrap();
+        assert!(got.contains(&"top=1=0".to_owned()), "{got:?}");
+        assert!(got.contains(&"shared=1.5=0".to_owned()), "{got:?}");
+        // What had no part in it keeps its newest build.
+        assert!(got.contains(&"filler13=4=0".to_owned()), "{got:?}");
     }
 
     #[test]

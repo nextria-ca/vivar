@@ -351,6 +351,10 @@ signature over that list; --target builds for another platform from the lockfile
         /// Authenticate the bundle with the bundle key (`vivar key generate`)
         #[arg(long)]
         sign: bool,
+        /// Make one folder (or an uncompressed .tar of it) that runs where it is copied to:
+        /// Python at its root, packages inside, no `vivar unpack`. Windows targets only
+        #[arg(long, requires = "target", conflicts_with_all = ["slim", "zstd", "use_host_cuda", "sign"])]
+        standalone: bool,
     },
     /// Extract a bundle made by `vivar pack` and make it activatable here
     #[command(
@@ -1299,6 +1303,7 @@ fn main() -> Result<()> {
             use_host_cuda,
             profile,
             sign,
+            standalone,
         } => {
             let project = require(project, &cwd)?;
             project.check_declared()?;
@@ -1323,8 +1328,24 @@ fn main() -> Result<()> {
                                 .map(|s| s.trim().to_owned())
                         })
                         .unwrap_or_else(|| "3.12".to_owned());
-                    let t = wheelhouse::Target::new(Some(&target), &python)?;
+                    let series = python.split('+').next().unwrap_or(&python);
+                    let t = wheelhouse::Target::new(Some(&target), series)?;
                     check_hashes(&project, &policy)?;
+                    if standalone {
+                        // Its files are signed or edited later, so none may
+                        // be a link into the shared store.
+                        std::env::set_var("VIVAR_LINK_MODE", "copy");
+                        bundle::pack_standalone(
+                            &policy,
+                            &project,
+                            output.as_deref(),
+                            t.os(),
+                            t.arch(),
+                            &python,
+                            profile.as_deref(),
+                        )?;
+                        return Ok(());
+                    }
                     bundle::pack_for_target(
                         &*backend,
                         &policy,
@@ -1572,31 +1593,39 @@ fn run_check(
     );
     let venv_dir = project.venv_root().join(".venv");
     let has_env = venv_dir.join("pyvenv.cfg").is_file();
+    // A project that is only packed (`native-python = false`) has none.
+    let syncable = nativedeps::check_syncable(project).is_ok();
     record(
         &mut results,
         "env",
-        if has_env {
+        if !syncable {
+            Ok("none: packed with --standalone, not synced".to_owned())
+        } else if has_env {
             Ok("present".to_owned())
         } else {
             Err(anyhow::anyhow!("no .venv; run `vivar sync`"))
         },
     );
-    record(
-        &mut results,
-        "licenses",
-        licenses::check(
-            &venv_dir,
-            policy.allow_licenses.as_deref(),
-            &policy.license_exceptions,
-        )
-        .map(|()| {
-            if policy.allow_licenses.is_some() {
-                "all within the allowlist".to_owned()
-            } else {
-                "no allowlist set".to_owned()
-            }
-        }),
-    );
+    if syncable {
+        record(
+            &mut results,
+            "licenses",
+            licenses::check(
+                &venv_dir,
+                policy.allow_licenses.as_deref(),
+                &policy.license_exceptions,
+            )
+            .map(|()| {
+                if policy.allow_licenses.is_some() {
+                    "all within the allowlist".to_owned()
+                } else {
+                    "no allowlist set".to_owned()
+                }
+            }),
+        );
+    } else {
+        results.push(("licenses", "skipped", "checked when packed".to_owned()));
+    }
     if no_audit {
         results.push(("audit", "skipped", "--no-audit".to_owned()));
     } else {
@@ -1622,7 +1651,7 @@ fn run_check(
     }
     if no_verify {
         results.push(("verify", "skipped", "--no-verify".to_owned()));
-    } else if has_env {
+    } else if syncable && has_env {
         // An unpacked bundle also gets its checksums re-verified, as `vivar verify` does.
         let integrity = if project.venv_root().join(bundle::CHECKSUMS).is_file() {
             bundle::verify_checksums(project.venv_root()).unwrap_or_else(|e| vec![e.to_string()])

@@ -58,6 +58,7 @@ Rules of thumb:
 vivar pack                              # <name>-<platform>.tar.gz: .venv + its Python + lock; unpacks anywhere
 vivar pack --slim --sign --zstd         # smaller, signed (Ed25519), zstd
 vivar pack --target linux-x86_64 --python 3.12   # build for another OS/arch from here
+vivar pack --target windows-x86_64 --python 3.12.16+20261215 --standalone   # a plain folder: runs where it is copied, no unpack
 vivar unpack app.tar.gz [dir]           # no uv, no network needed on the target
 vivar unpack --require-signature --not-before 2026-01-01 app.tar.gz
 vivar diff a.tar.gz b.tar.gz            # what changed; --patch makes a delta, `unpack --apply` applies it

@@ -1973,6 +1973,308 @@ fn cross_target_pack_builds_a_runnable_bundle() {
 }
 
 #[test]
+fn standalone_pack_is_a_folder_that_runs_where_it_is_copied() {
+    let tmp = TempDir::new("standalone");
+    let dir = &tmp.0;
+    init(dir);
+    ok(dir, &["add", "six", "pycodestyle"]);
+    fails_with(dir, &["pack", "--standalone"], "--target");
+    let pack = |target: &str, out: &Path| {
+        vivar(
+            dir,
+            &[
+                "pack",
+                "--standalone",
+                "--target",
+                target,
+                "--python",
+                "3.12",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        )
+    };
+    let refused = pack("linux-x86_64", &tmp.0.join("no"));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Windows targets only"));
+    assert!(!tmp.0.join("no").exists());
+
+    let folder = tmp.0.join("app env");
+    let out = pack("windows-x86_64", &folder);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for member in [
+        "python.exe",
+        "python312.dll",
+        "Lib/os.py",
+        "Lib/site-packages/six.py",
+        "Scripts/pycodestyle.cmd",
+        "Scripts/pycodestyle-script.py",
+        "vivar-env.toml",
+    ] {
+        assert!(folder.join(member).is_file(), "{member} missing");
+    }
+    // Only what the lock names: not the runtime's own pip, no venv, nothing
+    // that ties the folder to where it was made.
+    for member in ["Lib/site-packages/pip", "Lib/test", "pyvenv.cfg", ".venv"] {
+        assert!(
+            !folder.join(member).exists(),
+            "{member} should not be there"
+        );
+    }
+    let shim = read(&folder.join("Scripts").join("pycodestyle.cmd"));
+    assert!(shim.contains("%~dp0..\\python.exe"), "{shim}");
+    let here = tmp.0.to_str().unwrap();
+    for file in [
+        "Scripts/pycodestyle.cmd",
+        "Scripts/pycodestyle-script.py",
+        "vivar-env.toml",
+    ] {
+        assert!(!read(&folder.join(file)).contains(here), "{file}");
+    }
+    let manifest = read(&folder.join("vivar-env.toml"));
+    assert!(
+        manifest.contains("platform = \"windows-x86_64\"") && manifest.contains("lock-sha256"),
+        "{manifest}"
+    );
+    // Never a link into the shared store: these files get signed in place.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let six = folder.join("Lib/site-packages/six.py");
+        assert_eq!(fs::metadata(six).unwrap().nlink(), 1);
+    }
+    // What is there is not overwritten.
+    let again = pack("windows-x86_64", &folder);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already there"));
+
+    let tar = tmp.0.join("app.tar");
+    assert!(pack("windows-x86_64", &tar).status.success());
+    let listing = Command::new("tar")
+        .args(["-tf", tar.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing.contains("app/python.exe"), "{listing}");
+
+    if cfg!(windows) {
+        let moved = tmp.0.join("somewhere else");
+        fs::rename(&folder, &moved).unwrap();
+        // A copy of six among the user's own packages, and a stand-in for the
+        // startup module, are not the ones that load; nor in a child process.
+        let user = tmp.0.join("user base");
+        let theirs = user.join("Python312").join("site-packages");
+        fs::create_dir_all(&theirs).unwrap();
+        for name in ["six.py", "vivar_native.py"] {
+            fs::write(theirs.join(name), "raise SystemExit('the user copy')\n").unwrap();
+        }
+        let script = tmp.0.join("started.py");
+        fs::write(
+            &script,
+            "import multiprocessing, site, sys\n\
+             def where(_=None):\n\
+             \x20   import six\n\
+             \x20   assert six.__file__.startswith(sys.prefix), six.__file__\n\
+             \x20   assert not site.ENABLE_USER_SITE and sys.prefix == sys.base_prefix\n\
+             \x20   return sys.prefix\n\
+             if __name__ == '__main__':\n\
+             \x20   with multiprocessing.get_context('spawn').Pool(1) as p:\n\
+             \x20       assert p.map(where, [1]) == [where()]\n\
+             \x20   print(where())\n",
+        )
+        .unwrap();
+        let out = Command::new(moved.join("python.exe"))
+            .arg(&script)
+            .env("PYTHONUSERBASE", &user)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && stdout_of(&out).contains("somewhere else"),
+            "{}{}",
+            stdout_of(&out),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = Command::new(moved.join("Scripts").join("pycodestyle.cmd"))
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn standalone_pack_wants_a_choice_when_packages_share_a_file() {
+    let tmp = TempDir::new("standalone-overlap");
+    let dir = &tmp.0;
+    init(dir);
+    let mut script = String::from("import zipfile\n");
+    for name in ["aaa", "bbb"] {
+        let whl = dir.join(format!("{name}-1.0-py3-none-any.whl"));
+        script.push_str(&format!(
+            "with zipfile.ZipFile({:?}, 'w') as z:\n\
+             \x20   z.writestr('shared/__init__.py', 'FROM = \"{name}\"\\n')\n\
+             \x20   z.writestr('shared/same.py', '')\n\
+             \x20   z.writestr('shared/{}.py', 'FROM = \"{name}\"\\n')\n\
+             \x20   z.writestr('{name}-1.0.dist-info/entry_points.txt', '[console_scripts]\\n{}-tool = shared:{name}\\n')\n\
+             \x20   z.writestr('{name}-1.0.dist-info/METADATA', 'Metadata-Version: 2.1\\nName: {name}\\nVersion: 1.0\\n')\n\
+             \x20   z.writestr('{name}-1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')\n\
+             \x20   z.writestr('{name}-1.0.dist-info/RECORD', '')\n",
+            whl.to_str().unwrap(),
+            if name == "aaa" { "Case" } else { "case" },
+            if name == "aaa" { "My" } else { "my" },
+        ));
+    }
+    ok(dir, &["run", "python", "-c", &script]);
+    ok(
+        dir,
+        &[
+            "add",
+            "./aaa-1.0-py3-none-any.whl",
+            "./bbb-1.0-py3-none-any.whl",
+        ],
+    );
+    let folder = tmp.0.join("env");
+    let args = [
+        "pack",
+        "--standalone",
+        "--target",
+        "windows-x86_64",
+        "--python",
+        "3.12",
+        "-o",
+        folder.to_str().unwrap(),
+    ];
+    fails_with(dir, &args, "shared/__init__.py");
+    assert!(!folder.exists());
+    let left: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".vivar-standalone")
+        })
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let path = dir.join("pyproject.toml");
+    let text = read(&path);
+    let line = "standalone-replaces = [\"aaa\"]\n";
+    let text = match text.contains("[tool.vivar]\n") {
+        true => text.replace("[tool.vivar]\n", &format!("[tool.vivar]\n{line}")),
+        false => format!("{text}\n[tool.vivar]\n{line}"),
+    };
+    fs::write(&path, text).unwrap();
+    ok(dir, &args);
+    let site = folder.join("Lib").join("site-packages");
+    assert_eq!(
+        read(&site.join("shared").join("__init__.py")).trim(),
+        "FROM = \"aaa\""
+    );
+    // Windows has one file for these two names, so the folder does too.
+    let cased: Vec<_> = fs::read_dir(site.join("shared"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_lowercase() == "case.py")
+        .collect();
+    assert_eq!(cased.len(), 1);
+    assert_eq!(cased[0].file_name(), "Case.py");
+    assert_eq!(read(&cased[0].path()).trim(), "FROM = \"aaa\"");
+    assert!(folder.join("Scripts").join("My-tool.cmd").is_file());
+    // Both are there, and neither says where on this machine it came from.
+    for name in ["aaa", "bbb"] {
+        let info = site.join(format!("{name}-1.0.dist-info"));
+        assert!(info.join("METADATA").is_file());
+        assert!(!info.join("direct_url.json").exists());
+        assert!(!read(&info.join("RECORD")).contains("direct_url"));
+    }
+}
+
+#[test]
+#[ignore = "slow: downloads a Python and packages from conda-forge; run with --include-ignored (CI does)"]
+fn standalone_pack_lays_native_packages_over_its_own_python() {
+    let tmp = TempDir::new("standalone-native");
+    let dir = &tmp.0;
+    ok(dir, &["init", "demo", "--python", "3.12", "--no-sync"]);
+    let path = dir.join("pyproject.toml");
+    let text = read(&path);
+    let text = if text.contains("[tool.vivar]\n") {
+        text.replace(
+            "[tool.vivar]\n",
+            "[tool.vivar]\nplatforms = [\"win-64\"]\nnative-python = false\n",
+        )
+    } else {
+        format!("{text}\n[tool.vivar]\nplatforms = [\"win-64\"]\nnative-python = false\n")
+    };
+    fs::write(
+        &path,
+        format!("{text}\n[tool.vivar.native-dependencies]\nvc14_runtime = \"*\"\nbzip2 = \"*\"\n\n[tool.vivar.standalone-env]\nDATA_DIR = \"{{root}}/share\"\n"),
+    )
+    .unwrap();
+    ok(dir, &["lock"]);
+    let lock = read(&dir.join("vivar-native.lock"));
+    assert!(
+        lock.contains("name = \"vc14_runtime\"") && !lock.contains("name = \"python\""),
+        "{lock}"
+    );
+    ok(dir, &["check", "--no-audit"]);
+    fails_with(dir, &["upgrade-deps"], "--standalone");
+    // There is no Python to make a .venv of, and saying so changes no lock.
+    let before = read(&dir.join("uv.lock"));
+    fails_with(dir, &["sync"], "--standalone");
+    assert_eq!(before, read(&dir.join("uv.lock")));
+    // A package that needs conda's Python does not fit.
+    let good = read(&path);
+    fs::write(&path, good.replace("bzip2 = ", "six = ")).unwrap();
+    fails_with(dir, &["lock"], "take Python packages from the index");
+    fs::write(&path, &good).unwrap();
+    let folder = tmp.0.join("env");
+    ok(
+        dir,
+        &[
+            "pack",
+            "--standalone",
+            "--target",
+            "windows-x86_64",
+            "--python",
+            "3.12",
+            "-o",
+            folder.to_str().unwrap(),
+        ],
+    );
+    for member in [
+        "python.exe",
+        "msvcp140.dll",
+        "Library/bin/libbz2.dll",
+        "Lib/site-packages/00_vivar_native.pth",
+        "Lib/site-packages/vivar_native.py",
+    ] {
+        assert!(folder.join(member).is_file(), "{member} missing");
+    }
+    if cfg!(windows) {
+        let out = Command::new(folder.join("python.exe"))
+            .args([
+                "-c",
+                "import ssl, sqlite3, ctypes, os, sys; ctypes.WinDLL('libbz2.dll'); assert os.environ['DATA_DIR'] == sys.prefix + '/share'; assert os.environ['PATH'].startswith(os.path.join(sys.prefix, 'Library', 'bin'))",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
 fn zstd_pack_when_available() {
     let tmp = TempDir::new("zstd");
     let dir = &tmp.0;

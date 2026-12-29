@@ -36,6 +36,9 @@ pub struct PrefixLayout {
     pub windows: bool,
     /// `3.12`, for noarch python packages.
     pub python_mm: Option<String>,
+    /// The prefix is a folder that runs from wherever it is copied to: no
+    /// file is given this machine's path or replaces another package's.
+    pub standalone: bool,
 }
 
 impl PrefixLayout {
@@ -159,9 +162,9 @@ fn unpack(archive: &Path) -> Result<(Vec<Member>, Vec<Member>)> {
 
 fn safe_relative(p: &str) -> bool {
     !p.is_empty()
-        && !p.starts_with('/')
+        && !p.starts_with(['/', '\\'])
         && !p.contains(':')
-        && !p.split('/').any(|c| c == ".." || c.is_empty())
+        && !p.split(['/', '\\']).any(|c| c == ".." || c.is_empty())
 }
 
 /// What `info/paths.json` (or the older `info/has_prefix`) says about the
@@ -307,8 +310,20 @@ fn destination(path: &str, noarch_python: bool, layout: &PrefixLayout) -> Result
 
 /// Links `record` (already fetched to `archive`) into the prefix.
 pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Linked> {
+    // These name a file under conda-meta, and come from the lock.
+    for part in [&record.name, &record.version, &record.build] {
+        if part.contains(['/', '\\', ':']) {
+            bail!("invalid package record {part:?} in the native lock");
+        }
+    }
     let (info, pkg) = unpack(archive)?;
     let noarch_python = record.noarch.as_deref() == Some("python");
+    if noarch_python && layout.standalone {
+        bail!(
+            "{} is a Python package; a standalone folder takes those from the index",
+            record.name
+        );
+    }
     let holders = placeholders(&info);
     let prefix_text = layout.prefix.to_string_lossy().replace('\\', "/");
     let prefix_bytes = prefix_text.as_bytes();
@@ -352,6 +367,11 @@ pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Li
                 fs::create_dir_all(&dest)?;
                 continue;
             }
+            tar::Kind::Symlink | tar::Kind::Hardlink if layout.standalone => bail!(
+                "{}: {} is a link; a standalone folder holds plain files only",
+                record.filename,
+                m.path
+            ),
             tar::Kind::Symlink => {
                 if !link_stays_inside(&rel_of(&dest), &m.link) {
                     bail!(
@@ -397,7 +417,10 @@ pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Li
         // (Windows binaries do not load by that path); text files are rewritten.
         let holder = holders
             .iter()
-            .find(|(p, _, text)| *p == m.path && (*text || !layout.windows));
+            .find(|(p, _, text)| *p == m.path && (*text || !layout.windows))
+            // A standalone folder does not know where it will live: its files
+            // keep the placeholder rather than this machine's path.
+            .filter(|_| !layout.standalone);
         let mut bytes = m.data.clone();
         let mut mode = m.mode;
         if let Some((_, placeholder, text)) = holder {
@@ -414,6 +437,17 @@ pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Li
             fresh.extend_from_slice(bytes.get(end + 1..).unwrap_or(&[]));
             bytes = fresh;
             mode |= 0o755;
+        }
+        if layout.standalone
+            && dest.is_file()
+            && fs::read(&dest)? != bytes
+            && !is_c_runtime(&record.name, &m.path)
+        {
+            bail!(
+                "{}: {} is already in the folder with other content",
+                record.filename,
+                m.path
+            );
         }
         let _ = fs::remove_file(&dest);
         fs::write(&dest, &bytes).with_context(|| format!("writing {}", dest.display()))?;
@@ -445,6 +479,8 @@ pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Li
                     prefix: layout.prefix.clone(),
                     python: layout.python().to_string_lossy().into_owned(),
                     windows: layout.windows,
+                    shim_python: crate::install::PYTHON_BESIDE,
+                    replace: true,
                 };
                 for ep in eps {
                     let Some(text) = ep.as_str() else { continue };
@@ -482,8 +518,35 @@ pub fn link(record: &Record, archive: &Path, layout: &PrefixLayout) -> Result<Li
         files,
         placeholders: written,
     };
-    write_meta(&layout.prefix, record, &linked)?;
+    if layout.standalone {
+        // Where it was downloaded from stays with whoever builds: a private
+        // channel's address may hold a token.
+        let mut record = record.clone();
+        record.url = String::new();
+        write_meta(&layout.prefix, &record, &linked)?;
+    } else {
+        write_meta(&layout.prefix, record, &linked)?;
+    }
     Ok(linked)
+}
+
+/// The C runtime at a prefix's root, from the packages that carry it: the
+/// standalone interpreter brings an older or partial copy, which it replaces.
+fn is_c_runtime(package: &str, path: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    ["vc14_runtime", "vcomp14", "ucrt"].contains(&package)
+        && !path.contains('/')
+        && name.ends_with(".dll")
+        && [
+            "vcruntime",
+            "msvcp",
+            "concrt",
+            "vcomp",
+            "ucrtbase",
+            "api-ms-win-",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
 }
 
 fn write_meta(prefix: &Path, record: &Record, linked: &Linked) -> Result<()> {
@@ -709,6 +772,19 @@ mod tests {
     }
 
     #[test]
+    fn what_a_standalone_folder_replaces() {
+        assert!(is_c_runtime("vc14_runtime", "vcruntime140.dll"));
+        assert!(is_c_runtime("ucrt", "api-ms-win-core-file-l1-1-0.dll"));
+        assert!(!is_c_runtime("vc14_runtime", "python312.dll"));
+        assert!(!is_c_runtime(
+            "vc14_runtime",
+            "Library/bin/vcruntime140.dll"
+        ));
+        assert!(!is_c_runtime("other", "msvcp140.dll"));
+        assert!(!safe_relative("a\\..\\..\\b") && safe_relative("Library/bin/a.dll"));
+    }
+
+    #[test]
     fn links_a_noarch_package_and_records_it() {
         let dir = std::env::temp_dir().join(format!("vivar-condalink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -811,6 +887,7 @@ mod tests {
             prefix: prefix.clone(),
             windows: cfg!(windows),
             python_mm: Some("3.12".into()),
+            standalone: false,
         };
         let linked = link(&record, &archive, &layout).unwrap();
         let site = layout.site_packages().unwrap();

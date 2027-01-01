@@ -221,7 +221,7 @@ pub fn select(spec: Option<&str>) -> Result<Installed> {
 /// Downloads for this machine in the latest python-build-standalone release:
 /// `(version, file name, sha256)`, newest first. Pre-releases are left out.
 fn available() -> Result<Vec<([u32; 3], String, String)>> {
-    available_for(&triple()?)
+    available_for(&triple()?, None)
 }
 
 /// The python-build-standalone triple for an `(os, arch)` pair as vivar names
@@ -249,9 +249,20 @@ pub fn download_for(
     request: &str,
     dest: &Path,
 ) -> Result<(String, [u32; 3])> {
+    // `3.12.16+20261215` pins one python-build-standalone release, so the same
+    // request gives the same interpreter next year; without it, the newest.
+    let (request, build) = match request.split_once('+') {
+        Some((version, build)) => {
+            if build.is_empty() || !build.chars().all(|c| c.is_ascii_digit()) {
+                bail!("invalid Python build {build:?}; use a python-build-standalone release date, e.g. 3.12.16+20261215");
+            }
+            (version, Some(build))
+        }
+        None => (request, None),
+    };
     let wanted = parse_request(request)?;
     let triple = triple_for(os, arch);
-    let (version, file, digest) = available_for(&triple)?
+    let (version, file, digest) = available_for(&triple, build)?
         .into_iter()
         .find(|(v, _, _)| satisfies(*v, &wanted))
         .ok_or_else(|| anyhow!("no standalone CPython {request} build for {triple}"))?;
@@ -286,8 +297,14 @@ pub fn download_for(
     Ok((key, version))
 }
 
-fn available_for(triple: &str) -> Result<Vec<([u32; 3], String, String)>> {
-    let sums = crate::upgrade::fetch(&format!("{RELEASES}/latest/download/SHA256SUMS"), None)
+/// The builds one python-build-standalone release offers for `triple`: the
+/// release tagged `build`, or the latest.
+fn available_for(triple: &str, build: Option<&str>) -> Result<Vec<([u32; 3], String, String)>> {
+    let release = match build {
+        Some(tag) => format!("{RELEASES}/download/{tag}"),
+        None => format!("{RELEASES}/latest/download"),
+    };
+    let sums = crate::upgrade::fetch(&format!("{release}/SHA256SUMS"), None)
         .context("fetching the list of Python downloads")?;
     let suffix = format!("-{triple}-install_only_stripped.tar.gz");
     let mut out = Vec::new();

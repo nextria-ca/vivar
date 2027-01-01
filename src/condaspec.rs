@@ -149,8 +149,8 @@ impl Version {
         if n == 0 {
             return true;
         }
-        for i in 0..n - 1 {
-            if cmp_components(self.parts.get(i), Some(&prefix.parts[i])) != Ordering::Equal {
+        for (i, part) in prefix.parts.iter().enumerate().take(n - 1) {
+            if cmp_components(self.parts.get(i), Some(part)) != Ordering::Equal {
                 return false;
             }
         }

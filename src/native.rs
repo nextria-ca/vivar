@@ -896,12 +896,17 @@ fn apply(
     target: &wheelhouse::Target,
     source: &Source,
 ) -> Result<(usize, usize)> {
-    let present = install::installed(&layout.site)?;
+    // A standalone folder starts empty and each wheel goes in once: metadata
+    // already there came with another wheel and says nothing about this one.
+    let present = || match layout.standalone() {
+        true => Ok(Vec::new()),
+        false => install::installed(&layout.site),
+    };
     let want_names: BTreeSet<&str> = wanted.iter().map(|p| p.name.as_str()).collect();
     // Python packages the native prefix provides are its own, not ours.
     let native_owned = crate::condalink::owned_dist_infos(&layout.prefix);
     let mut removed = 0;
-    for dist in &present {
+    for dist in &present()? {
         let owned = dist
             .dist_info
             .file_name()
@@ -916,7 +921,7 @@ fn apply(
             removed += 1;
         }
     }
-    let present = install::installed(&layout.site)?;
+    let present = present()?;
     let mut installed = 0;
     for pkg in wanted {
         if present.iter().any(|d| same_install(pkg, d, lock_root)) {
@@ -2087,6 +2092,15 @@ impl Backend for NativeBackend {
     fn lock(&self, dir: &Path) -> Result<()> {
         let project = Project::require(dir)?;
         self.native_lock(&project, false)?;
+        // Without a Python of their own the native packages say nothing about
+        // the wheels, so uv may lock those, as it does for any other project.
+        let uv = !crate::nativedeps::native_python(&project)
+            && !self.policy.locked_index()
+            && std::env::var("VIVAR_BACKEND").as_deref() != Ok("native")
+            && crate::backend::uv_available();
+        if uv {
+            return crate::backend::UvBackend::new(&self.policy).lock(dir);
+        }
         self.relock(&project, &[], false, false)?;
         Ok(())
     }
@@ -2097,6 +2111,7 @@ impl Backend for NativeBackend {
 
     fn sync_with(&self, dir: &Path, groups: &[&str], extras: &[&str]) -> Result<()> {
         let project = crate::project::Project::require(dir)?;
+        crate::nativedeps::check_syncable(&project)?;
         let root = project.venv_root().to_path_buf();
         // Like `uv sync`: no lockfile, or one that no longer covers what the
         // project declares, is resolved first.
@@ -2116,6 +2131,7 @@ impl Backend for NativeBackend {
 
     fn upgrade(&self, dir: &Path, packages: &[String], dry_run: bool) -> Result<()> {
         let project = Project::require(dir)?;
+        crate::nativedeps::check_syncable(&project)?;
         if !dry_run && packages.is_empty() {
             self.native_lock(&project, true)?;
         }
@@ -2294,10 +2310,36 @@ impl Backend for NativeBackend {
     ) -> Result<()> {
         let project = crate::project::Project::require(dir)?;
         if crate::nativedeps::declared(&project) {
-            bail!("a project with native dependencies is packed where it is synced; `pack --target` cannot lay out a conda prefix for another machine yet");
+            bail!("a project with native dependencies is packed where it is synced; for another machine, `pack --target` needs --standalone");
         }
+        // `target` is a site-packages directory; scripts go beside it in bin/, as uv's layout does.
+        let layout = install::Layout {
+            site: target.to_path_buf(),
+            bin: target.join("bin"),
+            headers: target.join("include"),
+            prefix: target.to_path_buf(),
+            python: "python".to_owned(),
+            windows: triple_parts(triple)?.0 == "windows",
+            shim_python: install::PYTHON_BESIDE,
+            replace: true,
+        };
+        self.install_layout(&project, triple, python, group, &layout)
+    }
+}
+
+impl NativeBackend {
+    /// Installs the locked packages for another machine where `layout` says.
+    /// Nothing of the target's is run, so everything must be a wheel.
+    pub fn install_layout(
+        &self,
+        project: &crate::project::Project,
+        triple: &str,
+        python: &str,
+        group: Option<&str>,
+        layout: &install::Layout,
+    ) -> Result<()> {
         let lock = Lock::read(project.venv_root())?;
-        self.policy.check_lock(Some(&project), &lock)?;
+        self.policy.check_lock(Some(project), &lock)?;
         let (os, arch) = triple_parts(triple)?;
         let mut it = python.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
         let version = [
@@ -2313,17 +2355,29 @@ impl Backend for NativeBackend {
             None => (Vec::new(), Vec::new()),
         };
         let wanted = plan_with(&lock, &env, &groups, &extras)?;
+        for p in &wanted {
+            self.policy.check_deny(&[&p.name])?;
+        }
+        if layout.standalone() {
+            // The project and other members of its workspace are not part of
+            // the folder; one that something in it needs would be missed.
+            let needed: BTreeSet<&str> = wanted
+                .iter()
+                .flat_map(|p| p.dependencies.iter())
+                .map(|d| d.name.as_str())
+                .collect();
+            if let Some(p) = wanted
+                .iter()
+                .find(|p| p.source_kind == "editable" && needed.contains(p.name.as_str()))
+            {
+                bail!(
+                    "{} is an editable dependency; a standalone folder needs it as a wheel",
+                    p.name
+                );
+            }
+        }
         let series = format!("{}.{}", version[0], version[1]);
         let t = wheelhouse::Target::new(Some(&format!("{os}-{arch}")), &series)?;
-        // `target` is a site-packages directory; scripts go beside it in bin/, as uv's layout does.
-        let layout = install::Layout {
-            site: target.to_path_buf(),
-            bin: target.join("bin"),
-            headers: target.join("include"),
-            prefix: target.to_path_buf(),
-            python: "python".to_owned(),
-            windows: os == "windows",
-        };
         // Local files and directories count too: a wheel is laid out, an
         // archive or directory build is refused rather than left out.
         let registry: Vec<&Package> = wanted
@@ -2336,8 +2390,34 @@ impl Backend for NativeBackend {
                 )
             })
             .collect();
-        let (installed, _) = self.with_source(None, |source| {
-            apply(project.venv_root(), &registry, &layout, &t, source)
+        if !layout.standalone() {
+            let (installed, _) = self.with_source(None, |source| {
+                apply(project.venv_root(), &registry, layout, &t, source)
+            })?;
+            println!("native layout: {installed} package(s) for {triple}");
+            return Ok(());
+        }
+        // The packages allowed to replace files of others come last, in the
+        // order the project gives.
+        let last = Project::load(project.venv_root())?.standalone_replaces();
+        for name in &last {
+            if !registry.iter().any(|p| p.name == *name) {
+                bail!("`standalone-replaces` names {name}, which the lock does not have");
+            }
+        }
+        let rank = |p: &Package| last.iter().position(|n| *n == p.name);
+        let mut ordered = registry;
+        ordered.sort_by_key(|p| rank(p).map_or(0, |i| i + 1));
+        let first = ordered.iter().take_while(|p| rank(p).is_none()).count();
+        let replacing = install::Layout {
+            replace: true,
+            ..layout.clone()
+        };
+        let installed = self.with_source(None, |source| {
+            let root = project.venv_root();
+            let (a, _) = apply(root, &ordered[..first], layout, &t, source)?;
+            let (b, _) = apply(root, &ordered[first..], &replacing, &t, source)?;
+            Ok(a + b)
         })?;
         println!("native layout: {installed} package(s) for {triple}");
         Ok(())

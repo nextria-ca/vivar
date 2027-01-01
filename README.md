@@ -34,7 +34,7 @@ What works:
 - **Native dependencies**: `add --native gdal "cuda-toolkit 12.*"` solves conda-forge
   packages (and the Python itself) into `vivar-native.lock`, links them into `.venv` as a
   conda prefix that still works as a venv, and installs the PyPI packages into it. No
-  conda, no rattler: vivar reads the sharded repodata, decompresses zstd, solves and
+  conda, no rattler: vivar reads the sharded repodata, unpacks zstd and bzip2, solves and
   links on its own. Anaconda's commercial channels are refused unless policy says
   otherwise.
 
@@ -280,6 +280,20 @@ environments several times faster (the unpacking machine needs zstd too);
 `--use-host-cuda` leaves out the NVIDIA libraries from `nvidia-*` wheels when the
 target provides CUDA itself.
 
+**Standalone folders.** `vivar pack --target windows-x86_64 --standalone` makes one plain
+folder instead of an archive with a `.venv`: Python at its root, the locked packages in
+that Python's own `Lib\site-packages`, console scripts as `.cmd` files in `Scripts` that
+find `python.exe` one directory up. It runs from wherever it is copied to. There is no unpack
+command, no file is rewritten on the other machine and nothing there needs vivar, so
+executables can be signed once, where the folder is built. `-o name.tar` writes it as an
+uncompressed tar. Name the Python with its python-build-standalone release
+(`--python 3.12.16+20261215`) and the same vivar gives the same files from the same
+project files and profile. Two packages that ship the same file with different content
+stop the build, unless one of them is named in `[tool.vivar] standalone-replaces`: its
+files then win. The user's own site-packages folder is
+taken off the path at start; set `PYTHONNOUSERSITE=1` where not even its `.pth` files may run. Windows
+targets only; build from Linux, macOS or Windows.
+
 Policy for ML boxes is cooperative, not a sandbox: `telemetry = "off"` and
 `network = "offline"` set the environment variables that well-behaved libraries honour
 (Hugging Face, uv, pip, and friends); a process that ignores them can still reach the
@@ -386,8 +400,18 @@ under `~/.cache/vivar/conda`, `VIVAR_CONDA_TTL` for the index), with the whole
 `repodata.json` as the fallback for mirrors without shards. `CONDA_OVERRIDE_GLIBC`,
 `CONDA_OVERRIDE_CUDA` and friends set the virtual packages for another machine.
 
-Not yet: `pack --target` of a native environment (pack it where it is synced), and
-`.tar.bz2`-only packages (every current conda-forge build ships as `.conda`).
+With `[tool.vivar] native-python = false` the native packages come without a Python of
+their own and are laid over the standalone Python of `pack --target … --standalone`
+(DLLs and tools such as tesseract beside wheels from PyPI). The folder's Python adds
+`Library\bin` to `PATH` and to the DLL search when it starts, and sets the variables of
+`[tool.vivar.standalone-env]` (`TESSDATA_PREFIX = "{root}/share/tessdata"`, `{root}` being
+the folder): conda's activate scripts are not run. Such a project is locked and
+packed, not synced; uv, when it is there, locks its wheels (not under a locked index or
+`VIVAR_BACKEND=native`). To change it, edit `pyproject.toml` and run `vivar lock`. Python packages come from the
+index, not from conda-forge.
+
+Not yet: `pack --target` of a native environment without `--standalone` (pack it where it
+is synced).
 
 ## Verifying an environment works on this machine
 
@@ -520,7 +544,7 @@ Layout:
 - `src/native.rs`, `src/resolve.rs`, `src/install.rs`, `src/index.rs`, `src/pep.rs`, `src/zip.rs`: the uv-free backend.
 - `src/publish.rs`: `publish`, the legacy upload API through curl.
 - `src/nativedeps.rs`, `src/condaindex.rs`, `src/condasolve.rs`, `src/condalink.rs`, `src/condaspec.rs`,
-  `src/zstd.rs`, `src/msgpack.rs`, `src/tar.rs`: native dependencies from conda channels.
+  `src/zstd.rs`, `src/bzip2.rs`, `src/msgpack.rs`, `src/tar.rs`: native dependencies from conda channels.
 - `src/bundle.rs`: `pack`/`unpack` portable bundles (shells out to `tar`).
 - `src/verify.rs` + `src/verify.py`: `verify`, a Python driver run by the env's own interpreter.
 - `tests/cli.rs`: end-to-end tests against the built binary.

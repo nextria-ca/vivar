@@ -78,16 +78,23 @@ impl Target {
         let abi = parts.next()?;
         let py = parts.next()?.rsplit('-').next()?;
 
-        let py_ok = py.split('.').any(|tag| {
-            tag == self.py
-                || tag == "py3"
-                || tag == "py2.py3"
-                || (abi.split('.').any(|a| a == "abi3")
-                    && tag
-                        .strip_prefix("cp3")
-                        .and_then(|m| m.parse::<u32>().ok())
-                        .is_some_and(|m| m <= self.minor))
-        });
+        // `py312` with no ABI is for 3.12 and every later 3.x; the nearest to ours wins.
+        let pure = py
+            .split('.')
+            .filter(|_| self.py.starts_with("cp3") && abi.split('.').any(|a| a == "none"))
+            .filter_map(|tag| tag.strip_prefix("py3")?.parse::<u32>().ok())
+            .filter(|m| *m <= self.minor)
+            .max();
+        let py_ok = pure.is_some()
+            || py.split('.').any(|tag| {
+                tag == self.py
+                    || tag == "py3"
+                    || (abi.split('.').any(|a| a == "abi3")
+                        && tag
+                            .strip_prefix("cp3")
+                            .and_then(|m| m.parse::<u32>().ok())
+                            .is_some_and(|m| m <= self.minor))
+            });
         if !py_ok {
             return None;
         }
@@ -109,16 +116,21 @@ impl Target {
         // A native wheel for the exact interpreter beats pure-Python beats abi3,
         // and among native wheels the one with the oldest OS/libc floor wins:
         // it runs on the most machines.
-        let mut score = if any { 500 } else { 1000 };
-        if py.contains(&self.py) {
-            score += 100;
+        // Each kind of preference is a step larger than all below it together.
+        let mut score = if any { 5_000 } else { 10_000 };
+        let named = |wanted: &str| py.split('.').any(|tag| tag == wanted);
+        match pure {
+            _ if named(&self.py) => score += 1_000,
+            Some(m) if m == self.minor => score += 900,
+            Some(m) if !named("py3") => score -= 100 * (self.minor - m).min(30),
+            _ => {}
         }
         let floor = platforms
             .iter()
             .map(|p| platform_floor(p))
             .min()
             .unwrap_or(0);
-        Some(score - floor)
+        Some(score - floor.min(99))
     }
 
     fn platform_ok(&self, tag: &str) -> bool {
@@ -352,6 +364,28 @@ mod tests {
             linux.score("numpy-2.5.4-cp312-cp312-manylinux_2_28_x86_64.whl")
                 > linux.score("six-1.17.0-py3-none-any.whl")
         );
+        // One pure wheel per Python: ours, else one for any 3, else the nearest below.
+        let pure = |tag: &str| linux.score(&format!("multiprocess-0.70.19-{tag}-none-any.whl"));
+        assert!(pure("py312") > pure("py3"));
+        assert_eq!(pure("py2.py3"), pure("py3"));
+        assert!(pure("py3") > pure("py311"));
+        assert!(pure("py311") > pure("py39"));
+        assert!(pure("py39").is_some());
+        assert!(pure("py313").is_none());
+        assert!(pure("cp311").is_none());
+        assert!(pure("cp312") > pure("py312"));
+        // The nearest Python comes before the oldest libc, and such a tag says nothing of an ABI.
+        assert!(
+            linux.score("x-1.0-py311-none-manylinux_2_28_x86_64.whl")
+                > linux.score("x-1.0-py310-none-manylinux_2_17_x86_64.whl")
+        );
+        assert!(linux
+            .score("x-1.0-py311-cp312-manylinux_2_17_x86_64.whl")
+            .is_none());
+        let far = Target::new(None, "3.501").unwrap();
+        assert!(far.score("x-1.0-py30-none-any.whl").is_some());
+        let two = Target::new(None, "2.7").unwrap();
+        assert!(two.score("x-1.0-py37-none-any.whl").is_none());
         // Older floors win ties; free-threaded builds never match a regular interpreter.
         assert!(
             linux.score("numpy-2.5.4-cp312-cp312-manylinux_2_17_x86_64.whl")

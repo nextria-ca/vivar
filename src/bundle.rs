@@ -1183,6 +1183,376 @@ fn build_for_target(
     archive(&tree, name, output, opts)
 }
 
+/// What a standalone folder records about how it was made. No date: the same
+/// locks give the same folder.
+pub const STANDALONE: &str = "vivar-env.toml";
+
+/// Builds the project as one folder that runs from wherever it is copied to:
+/// the target's Python at the root, the locked packages in that Python's own
+/// site-packages, native packages in the same tree. No file is given a path of
+/// this machine and no launcher is patched, so nothing has to be unpacked,
+/// rewritten or run at the destination, and executables can be signed once
+/// here. `output` is the folder to make, or a `.tar` (not compressed) of it.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_standalone(
+    policy: &crate::project::Policy,
+    project: &crate::project::Project,
+    output: Option<&Path>,
+    os: &str,
+    arch: &str,
+    python: &str,
+    profile: Option<&str>,
+) -> Result<PathBuf> {
+    if os != "windows" {
+        bail!("--standalone makes folders for Windows targets only (Unix console scripts need an absolute path)");
+    }
+    let output = absolute(
+        &output
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(format!("{}-{os}-{arch}", project.name()))),
+    )?;
+    if fs::symlink_metadata(&output).is_ok() {
+        bail!(
+            "{} is already there; remove it or name another output",
+            output.display()
+        );
+    }
+    let as_tar = output.extension().is_some_and(|e| e == "tar");
+    let parent = output.parent().context("the output has no parent")?;
+    fs::create_dir_all(parent)?;
+    // Built beside the output, then renamed: a failed build leaves nothing
+    // that looks finished. The directory is new, so it is ours to remove.
+    let stage = new_dir(parent)?;
+    let made = standalone_tree(policy, project, os, arch, python, profile, &stage).and_then(
+        |(tree, version, files)| {
+            let built = match as_tar {
+                true => plain_tar(&tree, &output)?,
+                false => tree,
+            };
+            fs::rename(&built, &output)?;
+            Ok((version, files))
+        },
+    );
+    let _ = fs::remove_dir_all(&stage);
+    let (version, files) = made?;
+    println!(
+        "Built {} (Python {version}, {files} files). Copy it anywhere and run its python.exe; no unpack step",
+        output.display()
+    );
+    Ok(output)
+}
+
+/// Makes a directory in `parent` that was not there before.
+fn new_dir(parent: &Path) -> Result<PathBuf> {
+    let pid = std::process::id();
+    for n in 0..1000 {
+        let dir = parent.join(format!(".vivar-standalone-{pid}-{n}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    bail!("no free directory name in {}", parent.display())
+}
+
+/// Native tools and DLLs are in directories Windows does not search, and some
+/// need a variable to find their data; conda's activate scripts see to both,
+/// and a standalone folder has none. This module does, loaded by its `.pth`
+/// file whenever the folder's Python starts.
+fn startup_module(env: &[(String, String)]) -> String {
+    let env: String = env
+        .iter()
+        .map(|(k, v)| format!("    {}: {},\n", py_str(k), py_str(v)))
+        .collect();
+    format!(
+        r#""""Lets this folder's Python, and what it starts, find the native files beside it."""
+import os
+import sys
+
+_ENV = {{
+{env}}}
+
+for _name, _value in _ENV.items():
+    os.environ[_name] = _value.replace("{{root}}", sys.prefix)
+
+for _dir in (r"Library\usr\bin", r"Library\mingw-w64\bin", r"Library\bin"):
+    _dir = os.path.join(sys.prefix, _dir)
+    if os.path.isdir(_dir):
+        _path = os.environ.get("PATH", "")
+        if _dir.lower() not in _path.lower().split(os.pathsep):
+            os.environ["PATH"] = _dir + os.pathsep + _path if _path else _dir
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(_dir)
+"#
+    )
+}
+
+/// `s` as a Python string literal.
+fn py_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Python runs the `.pth` files of a folder in the order of their names; this
+/// one goes before any that a package ships.
+const STARTUP_FILE: &str = "00_vivar_native.pth";
+
+/// Runs before anything is imported from the folder's site-packages. The
+/// user's own site-packages come first on the path, where they would stand in
+/// for what is shipped (and for the module itself), so they go. One line, and
+/// names only through defaults: that is what a `.pth` file can hold. Python
+/// has read that folder's own `.pth` files by then; only `PYTHONNOUSERSITE`
+/// or `-s` keeps those out.
+const STARTUP_LINE: &str = "import os, site, sys; site.ENABLE_USER_SITE = False; sys.path[:] = filter(lambda p, n=os.path.normcase, u=os.path.abspath(str(site.USER_SITE)): n(p) != n(u), sys.path); import vivar_native\n";
+
+fn standalone_tree(
+    policy: &crate::project::Policy,
+    project: &crate::project::Project,
+    os: &str,
+    arch: &str,
+    python: &str,
+    profile: Option<&str>,
+    stage: &Path,
+) -> Result<(PathBuf, String, usize)> {
+    let root = project.venv_root();
+    let tree = stage.join("env");
+    let subdir = crate::condaindex::subdir_for(&format!("{os}-{arch}"))?;
+    let native = crate::nativedeps::declared(project);
+    if native && crate::nativedeps::native_python(project) {
+        bail!("--standalone brings its own Python; set `native-python = false` under `[tool.vivar]` and run `vivar lock` so the native packages come without one");
+    }
+    if native && !crate::nativedeps::lock_covers(project, &subdir) {
+        bail!(
+            "{} does not match the native dependencies for {subdir}; run `vivar lock`",
+            crate::nativedeps::LOCKFILE
+        );
+    }
+
+    // 1. The interpreter, at the root of the folder.
+    let (key, [a, b, c]) = crate::python::download_for(os, arch, python, stage)?;
+    let version = format!("{a}.{b}.{c}");
+    fs::rename(stage.join(&key), &tree)?;
+    // The runtime's own pip is not in the lock.
+    let site = tree.join("Lib").join("site-packages");
+    if site.is_dir() {
+        fs::remove_dir_all(&site)?;
+    }
+    fs::create_dir_all(&site)?;
+    let mut manifest = DocumentMut::new();
+    manifest["name"] = value(project.name());
+    manifest["platform"] = value(format!("{os}-{arch}"));
+    manifest["python"] = value(&version);
+    if let Some((_, build)) = python.split_once('+') {
+        manifest["python-build"] = value(build);
+    }
+
+    // 2. Native packages, then the locked wheels over them.
+    if native {
+        let linked = crate::nativedeps::link_standalone(root, policy, &subdir, &tree)?;
+        println!("{linked} native package(s) for {subdir}");
+    }
+    let env = crate::project::Project::load(root)?.standalone_env()?;
+    let layout = crate::install::Layout {
+        site,
+        bin: tree.join("Scripts"),
+        headers: tree.join("Include"),
+        prefix: tree.clone(),
+        python: "python".to_owned(),
+        windows: true,
+        shim_python: crate::install::PYTHON_ABOVE,
+        replace: false,
+    };
+    crate::native::NativeBackend::new(policy).install_layout(
+        project,
+        &crate::python::triple_for(os, arch),
+        &version,
+        profile,
+        &layout,
+    )?;
+    crate::licenses::check_site(
+        &layout.site,
+        policy.allow_licenses.as_deref(),
+        &policy.license_exceptions,
+    )?;
+
+    for (name, text) in [
+        ("vivar_native.py", startup_module(&env)),
+        (STARTUP_FILE, STARTUP_LINE.to_owned()),
+    ] {
+        let file = layout.site.join(name);
+        if file.exists() {
+            bail!("a package ships {name}, which is this folder's own startup file");
+        }
+        fs::write(file, text)?;
+    }
+    // Where a package was installed from may be a private address.
+    if let Ok(entries) = fs::read_dir(tree.join("Lib").join("site-packages")) {
+        for entry in entries.flatten() {
+            forget_origin(&entry.path())?;
+        }
+    }
+
+    // 3. What no environment needs at run time.
+    for dir in ["test", "ensurepip", "idlelib", "turtledemo"] {
+        let _ = fs::remove_dir_all(tree.join("Lib").join(dir));
+    }
+    if let Ok(entries) = fs::read_dir(tree.join("tcl")) {
+        for entry in entries.flatten() {
+            let _ = fs::remove_dir_all(entry.path().join("demos"));
+        }
+    }
+
+    // 4. Windows sees `lib` and `Lib` as one directory; so does the folder.
+    fold_case(&tree)?;
+    if !tree.join("python.exe").is_file() {
+        bail!("the folder has no python.exe at its root");
+    }
+
+    // 5. What it was built from, by hash: the files themselves may name
+    // private indexes and stay with whoever builds.
+    manifest["lock-sha256"] = value(crate::sha256::file(&root.join("uv.lock"))?);
+    if native {
+        manifest["native-lock-sha256"] = value(crate::sha256::file(
+            &root.join(crate::nativedeps::LOCKFILE),
+        )?);
+    }
+    manifest["created-by"] = value(concat!("vivar ", env!("CARGO_PKG_VERSION")));
+    fs::write(tree.join(STANDALONE), manifest.to_string())?;
+
+    let mut files = Vec::new();
+    walk(&tree, Path::new(""), &mut files)?;
+    Ok((tree, version, files.len()))
+}
+
+/// Removes a distribution's `direct_url.json` and its line in RECORD.
+fn forget_origin(dist_info: &Path) -> Result<()> {
+    let file = dist_info.join("direct_url.json");
+    if !dist_info.extension().is_some_and(|e| e == "dist-info") || !file.is_file() {
+        return Ok(());
+    }
+    fs::remove_file(&file)?;
+    let record = dist_info.join("RECORD");
+    let text = fs::read_to_string(&record)?;
+    let kept: String = text
+        .lines()
+        .filter(|l| !l.contains(".dist-info/direct_url.json,"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(record, kept)?;
+    Ok(())
+}
+
+/// Merges entries of one directory whose names differ only by case, as the
+/// Windows file system will. Two different files under one such name, or a
+/// link (which a plain copy would lose), are errors.
+fn fold_case(dir: &Path) -> Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()?;
+    entries.sort();
+    let mut seen: std::collections::BTreeMap<String, PathBuf> = Default::default();
+    for path in entries {
+        if path.is_symlink() {
+            bail!(
+                "{} is a link; a standalone folder holds plain files only",
+                path.display()
+            );
+        }
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let Some(kept) = seen.get(&name) else {
+            seen.insert(name, path);
+            continue;
+        };
+        if path.is_dir() && kept.is_dir() {
+            merge_dir(&path, kept)?;
+        } else if path.is_file() && kept.is_file() && fs::read(&path)? == fs::read(kept)? {
+            fs::remove_file(&path)?;
+        } else {
+            bail!(
+                "{} and {} are one name on Windows",
+                kept.display(),
+                path.display()
+            );
+        }
+    }
+    for path in seen.values().filter(|p| p.is_dir()) {
+        fold_case(path)?;
+    }
+    Ok(())
+}
+
+/// Moves what is in `from` into `to`; names that differ by case are left for
+/// `fold_case`, which visits `to` next.
+fn merge_dir(from: &Path, to: &Path) -> Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if !dest.exists() {
+            fs::rename(entry.path(), &dest)?;
+        } else if entry.path().is_dir() && dest.is_dir() {
+            merge_dir(&entry.path(), &dest)?;
+        } else if fs::read(entry.path())? != fs::read(&dest)? {
+            bail!(
+                "{} and {} are one name on Windows",
+                dest.display(),
+                entry.path().display()
+            );
+        }
+    }
+    fs::remove_dir_all(from)?;
+    Ok(())
+}
+
+/// A tar of `tree`, not compressed, with everything under the name of
+/// `output`; made beside `tree`. With GNU tar the order, dates and owners are
+/// fixed too, so equal folders give equal archives.
+fn plain_tar(tree: &Path, output: &Path) -> Result<PathBuf> {
+    let name = output.file_stem().context("the output has no name")?;
+    let stage = tree.parent().context("the folder has no parent")?;
+    let inner = stage.join("tar");
+    fs::create_dir_all(&inner)?;
+    fs::rename(tree, inner.join(name))?;
+    let file = stage.join("out.tar");
+    let mut tar = Command::new("tar");
+    if cfg!(target_os = "linux") {
+        tar.args([
+            "--sort=name",
+            "--mtime=@0",
+            "--owner=0",
+            "--group=0",
+            "--numeric-owner",
+        ]);
+    }
+    let status = tar
+        .arg("-cf")
+        .arg(&file)
+        .arg("-C")
+        .arg(&inner)
+        .arg("--")
+        .arg(name)
+        .status()
+        .context("failed to run `tar`")?;
+    if !status.success() {
+        bail!("tar failed");
+    }
+    Ok(file)
+}
+
 fn archive(tree: &Tree, name: &str, output: Option<&Path>, opts: PackOptions) -> Result<PathBuf> {
     let ext = if opts.zstd { "tar.zst" } else { "tar.gz" };
     let output = absolute(

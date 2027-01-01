@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Where a wheel's files go.
+#[derive(Clone)]
 pub struct Layout {
     /// site-packages
     pub site: PathBuf,
@@ -24,9 +25,26 @@ pub struct Layout {
     pub python: String,
     /// generate Windows `.cmd` shims instead of shebang scripts
     pub windows: bool,
+    /// `python.exe` as a Windows shim in `bin` reaches it: beside it in a
+    /// venv, one directory up where the interpreter is the environment's root
+    pub shim_python: &'static str,
+    /// a file another package already installed may be replaced; standalone
+    /// folders allow it only to packages the project names
+    pub replace: bool,
 }
 
+/// `Layout::shim_python` where `python.exe` sits beside the scripts.
+pub const PYTHON_BESIDE: &str = "python.exe";
+/// `Layout::shim_python` where the scripts sit one directory below `python.exe`.
+pub const PYTHON_ABOVE: &str = "..\\python.exe";
+
 impl Layout {
+    /// A folder that runs from wherever it is copied to (`pack --standalone`):
+    /// its files go to other machines, so none names a path of this one.
+    pub fn standalone(&self) -> bool {
+        self.shim_python == PYTHON_ABOVE
+    }
+
     /// The layout of a vivar/uv venv at `venv` for Python `major.minor`.
     pub fn venv(venv: &Path, python_mm: &str, windows: bool) -> Layout {
         let bin = venv.join(if windows { "Scripts" } else { "bin" });
@@ -48,6 +66,8 @@ impl Layout {
             prefix: venv.to_path_buf(),
             python: python.to_string_lossy().into_owned(),
             windows,
+            shim_python: PYTHON_BESIDE,
+            replace: true,
         }
     }
 }
@@ -141,12 +161,27 @@ pub fn install_wheel_from(
     }
 
     let mut record: Vec<(String, String, u64)> = Vec::new(); // (path relative to site, hash, size)
+    let mut clashes: Vec<String> = Vec::new();
+    let differs = |path: &Path, bytes: &[u8]| -> Result<bool> {
+        Ok(!layout.replace && path.is_file() && fs::read(path)? != bytes)
+    };
     let rel_to_site = |target: &Path| -> String { relative(&layout.site, target) };
     for entry in &entries {
         if entry.is_dir() || entry.name == format!("{dist_info}/RECORD") {
             continue;
         }
-        let target = if let Some(rest) = entry.name.strip_prefix(&data_dir) {
+        let in_data = entry.name.strip_prefix(&data_dir);
+        let inside = in_data
+            .and_then(|rest| rest.split_once('/'))
+            .map_or(entry.name.as_str(), |(_, path)| path);
+        if !safe_relative(&entry.name) || !safe_relative(inside) {
+            bail!(
+                "{}: refusing to write {} outside the environment",
+                wheel.display(),
+                entry.name
+            );
+        }
+        let target = if let Some(rest) = in_data {
             let (scheme, path) = rest.split_once('/').unwrap_or((rest, ""));
             if path.is_empty() {
                 continue;
@@ -161,13 +196,10 @@ pub fn install_wheel_from(
         } else {
             layout.site.join(&entry.name)
         };
-        if !safe_relative(&entry.name) {
-            bail!(
-                "{}: refusing to write {} outside the environment",
-                wheel.display(),
-                entry.name
-            );
-        }
+        let target = match layout.replace && layout.standalone() {
+            true => make_way(layout, &target)?,
+            false => target,
+        };
         let mut bytes = zip::read(&data, entry)?;
         let is_script = entry.name.starts_with(&data_dir)
             && entry.name[data_dir.len()..].starts_with("scripts/");
@@ -181,6 +213,9 @@ pub fn install_wheel_from(
             let rest = &bytes[first_end.min(bytes.len())..];
             rewritten.extend_from_slice(rest.strip_prefix(b"\n").unwrap_or(rest));
             bytes = rewritten;
+        }
+        if differs(&target, &bytes)? {
+            clashes.push(entry.name.clone());
         }
         fs::create_dir_all(target.parent().context("target has no parent")?)?;
         let mode = if is_script { 0o755 } else { entry.mode & 0o777 };
@@ -201,7 +236,17 @@ pub fn install_wheel_from(
     let entry_points = fs::read_to_string(layout.site.join(&dist_info).join("entry_points.txt"))
         .unwrap_or_default();
     for (name, module, attr) in console_scripts(&entry_points) {
+        if name.contains(['/', '\\', ':']) || name.is_empty() {
+            bail!("{}: invalid console script name {name:?}", wheel.display());
+        }
         for (path, bytes) in script_files(layout, &name, &module, &attr) {
+            let path = match layout.replace && layout.standalone() {
+                true => make_way(layout, &path)?,
+                false => path,
+            };
+            if differs(&path, &bytes)? {
+                clashes.push(rel_to_site(&path));
+            }
             fs::create_dir_all(&layout.bin)?;
             fs::write(&path, &bytes)?;
             #[cfg(unix)]
@@ -211,6 +256,15 @@ pub fn install_wheel_from(
             }
             record.push((rel_to_site(&path), record_hash(&bytes), bytes.len() as u64));
         }
+    }
+
+    if !clashes.is_empty() {
+        bail!(
+            "{stem}: {} file(s) are already in the folder with other content: {}{}\n(to have this package's files win, add it to `standalone-replaces` under [tool.vivar])",
+            clashes.len(),
+            clashes[..clashes.len().min(5)].join(", "),
+            if clashes.len() > 5 { ", …" } else { "" }
+        );
     }
 
     let info = layout.site.join(&dist_info);
@@ -421,7 +475,8 @@ fn script_files(layout: &Layout, name: &str, module: &str, attr: &str) -> Vec<(P
     if layout.windows {
         let script = layout.bin.join(format!("{name}-script.py"));
         let shim = layout.bin.join(format!("{name}.cmd"));
-        let cmd = format!("@echo off\r\n\"%~dp0python.exe\" \"%~dp0{name}-script.py\" %*\r\n");
+        let python = layout.shim_python;
+        let cmd = format!("@echo off\r\n\"%~dp0{python}\" \"%~dp0{name}-script.py\" %*\r\n");
         vec![
             (script, format!("#!{}\n{body}", layout.python).into_bytes()),
             (shim, cmd.into_bytes()),
@@ -463,6 +518,50 @@ fn base64url(bytes: &[u8]) -> String {
     out
 }
 
+/// Where `path` goes in `layout` when Windows will hold the result: a file
+/// whose name differs from the new one only by case makes way for it, since a
+/// module loads only under the exact name of its file. Folders keep the
+/// spelling they have, so two spellings of a package's folder are refused.
+fn make_way(layout: &Layout, path: &Path) -> Result<PathBuf> {
+    let root = &layout.prefix;
+    let Ok(rest) = path.strip_prefix(root) else {
+        return Ok(path.to_owned());
+    };
+    let mut at = root.to_owned();
+    for part in rest {
+        let name = part.to_string_lossy().to_lowercase();
+        let mut next = at.join(part);
+        let exact = at.is_dir()
+            && fs::read_dir(&at)?
+                .flatten()
+                .any(|e| e.file_name() == *part && e.path().is_dir());
+        if at.is_dir() && !exact {
+            for entry in fs::read_dir(&at)? {
+                let entry = entry?;
+                if entry.file_name() == *part
+                    || entry.file_name().to_string_lossy().to_lowercase() != name
+                {
+                    continue;
+                }
+                if entry.path().is_dir() {
+                    if at.starts_with(&layout.site) {
+                        bail!(
+                            "{} and {} are one folder on Windows; a package can only be imported under one of the names",
+                            entry.path().display(),
+                            next.display()
+                        );
+                    }
+                    next = entry.path();
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        at = next;
+    }
+    Ok(at)
+}
+
 fn relative(base: &Path, target: &Path) -> String {
     let mut up = 0;
     let mut b = base.to_path_buf();
@@ -478,8 +577,10 @@ fn relative(base: &Path, target: &Path) -> String {
     }
 }
 
+/// Backslashes separate directories too, where the files are written or, for
+/// a folder built for Windows, where they are used.
 fn safe_relative(p: &str) -> bool {
-    !p.starts_with('/') && !p.contains(':') && !p.split('/').any(|c| c == "..")
+    !p.starts_with(['/', '\\']) && !p.contains(':') && !p.split(['/', '\\']).any(|c| c == "..")
 }
 
 fn csv_field(s: &str) -> String {
@@ -521,6 +622,7 @@ mod tests {
             "pkg/a.py"
         );
         assert!(safe_relative("pkg/a.py") && !safe_relative("../x") && !safe_relative("/abs"));
+        assert!(!safe_relative("pkg\\..\\..\\x") && !safe_relative("\\abs"));
         assert_eq!(csv_first("\"a,b\",sha256=x,1").as_deref(), Some("a,b"));
         assert_eq!(csv_first("plain,,").as_deref(), Some("plain"));
         let eps = console_scripts(

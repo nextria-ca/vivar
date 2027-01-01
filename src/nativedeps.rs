@@ -276,7 +276,9 @@ pub fn lock(project: &Project, policy: &Policy, upgrade: bool) -> Result<Vec<Str
     let urls = channel_urls(project, policy)?;
     let series = python_series(project);
     let mut roots = specs.clone();
-    roots.insert(0, MatchSpec::parse(&format!("python {series}.*"))?);
+    if project.native_python() {
+        roots.insert(0, MatchSpec::parse(&format!("python {series}.*"))?);
+    }
     let previous = NativeLock::read(&root)?.unwrap_or_default();
     let subdirs = subdirs(project)?;
     let mut packages = Vec::new();
@@ -304,28 +306,23 @@ pub fn lock(project: &Project, policy: &Policy, upgrade: bool) -> Result<Vec<Str
         for r in &solved {
             policy.check_deny(&[&r.name])?;
         }
-        if let Some(allow) = policy.allow_licenses.as_deref() {
-            let bad: Vec<String> = solved
-                .iter()
-                .filter(|r| {
-                    !policy
-                        .license_exceptions
-                        .contains(&project::normalize(&r.name))
-                })
-                .filter(|r| !crate::licenses::allowed(r.license.as_deref().unwrap_or(""), allow))
-                .map(|r| {
-                    format!(
-                        "  {} {}: {}",
-                        r.name,
-                        r.version,
-                        r.license.as_deref().unwrap_or("no license declared")
-                    )
-                })
-                .collect();
-            if !bad.is_empty() {
+        check_licenses(&solved, policy)?;
+        if !project.native_python() {
+            if let Some(python) = solved.iter().find(|r| r.name == "python") {
+                let by: Vec<&str> = solved
+                    .iter()
+                    .filter(|r| {
+                        r.depends
+                            .iter()
+                            .any(|d| d.split_whitespace().next() == Some("python"))
+                    })
+                    .map(|r| r.name.as_str())
+                    .collect();
                 bail!(
-                    "native packages with licenses outside the allowlist:\n{}",
-                    bad.join("\n")
+                    "`native-python = false`, but {} need{} python {} for {subdir}; take Python packages from the index instead",
+                    by.join(", "),
+                    if by.len() == 1 { "s" } else { "" },
+                    python.version
                 );
             }
         }
@@ -372,6 +369,10 @@ pub fn lock(project: &Project, policy: &Policy, upgrade: bool) -> Result<Vec<Str
 /// pinned.
 pub fn lock_is_current(project: &Project) -> bool {
     let project = owner(project);
+    if !project.native_python() {
+        // Not for this machine: every platform it is packed for counts.
+        return subdirs(&project).is_ok_and(|s| s.iter().all(|s| lock_covers(&project, s)));
+    }
     let root = project.venv_root();
     let Ok(Some(lock)) = NativeLock::read(root) else {
         return false;
@@ -386,8 +387,7 @@ pub fn lock_is_current(project: &Project) -> bool {
     project
         .native_dependencies()
         .iter()
-        .filter_map(|s| MatchSpec::parse(s).ok())
-        .all(|s| locked.iter().any(|r| s.matches(r)))
+        .all(|s| MatchSpec::parse(s).is_ok_and(|s| locked.iter().any(|r| s.matches(r))))
 }
 
 /// conda names whose PyPI name differs.
@@ -443,6 +443,7 @@ pub fn sync(project: &Project, policy: &Policy) -> Result<(usize, usize)> {
     let root = project.venv_root().to_path_buf();
     let lock =
         NativeLock::read(&root)?.ok_or_else(|| anyhow!("no {LOCKFILE}; run `vivar lock` first"))?;
+    check_syncable(project)?;
     let subdir = condaindex::host_subdir();
     let wanted: Vec<&Record> = lock.for_subdir(&subdir);
     if wanted.is_empty() {
@@ -479,6 +480,7 @@ pub fn sync(project: &Project, policy: &Policy) -> Result<(usize, usize)> {
         prefix: prefix.clone(),
         windows: cfg!(windows),
         python_mm: Some(python_mm.clone()),
+        standalone: false,
     };
     let present = condalink::installed(&prefix)?;
     let same = |l: &condalink::Linked, r: &Record| {
@@ -517,6 +519,125 @@ pub fn sync(project: &Project, policy: &Policy) -> Result<(usize, usize)> {
     }
     venv_face(&prefix, &python.version, &project.name())?;
     Ok((linked, removed))
+}
+
+/// Native packages with licenses outside the policy's allowlist are an error.
+fn check_licenses(records: &[Record], policy: &Policy) -> Result<()> {
+    let Some(allow) = policy.allow_licenses.as_deref() else {
+        return Ok(());
+    };
+    let bad: Vec<String> = records
+        .iter()
+        .filter(|r| {
+            !policy
+                .license_exceptions
+                .contains(&project::normalize(&r.name))
+        })
+        .filter(|r| !crate::licenses::allowed(r.license.as_deref().unwrap_or(""), allow))
+        .map(|r| {
+            format!(
+                "  {} {}: {}",
+                r.name,
+                r.version,
+                r.license.as_deref().unwrap_or("no license declared")
+            )
+        })
+        .collect();
+    if !bad.is_empty() {
+        bail!(
+            "native packages with licenses outside the allowlist:\n{}",
+            bad.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// Whether the environment's native packages bring their own Python
+/// (`[tool.vivar] native-python`, which belongs to the workspace's root).
+pub fn native_python(project: &Project) -> bool {
+    owner(project).native_python()
+}
+
+/// `sync` makes a prefix with its own Python; `native-python = false` leaves
+/// that out, for `pack --standalone`.
+pub fn check_syncable(project: &Project) -> Result<()> {
+    if declared(project) && !native_python(project) {
+        bail!("`native-python = false` leaves the native packages without a Python of their own; such a project is built with `vivar pack --target … --standalone`, not synced");
+    }
+    Ok(())
+}
+
+/// Lays the packages locked for `subdir` over the standalone interpreter in
+/// the folder at `prefix`, for `pack --standalone`. Returns how many.
+pub fn link_standalone(root: &Path, policy: &Policy, subdir: &str, prefix: &Path) -> Result<usize> {
+    let lock =
+        NativeLock::read(root)?.ok_or_else(|| anyhow!("no {LOCKFILE}; run `vivar lock` first"))?;
+    let wanted = lock.for_subdir(subdir);
+    if wanted.is_empty() {
+        bail!(
+            "{LOCKFILE} covers {} but not {subdir}; add it to `[tool.vivar] platforms` and lock again",
+            lock.platforms.join(", ")
+        );
+    }
+    for url in &lock.channels {
+        policy.check_channel(url)?;
+    }
+    for r in &wanted {
+        policy.check_deny(&[&r.name])?;
+        policy.check_package_url(&r.url)?;
+    }
+    let records: Vec<Record> = wanted.iter().map(|r| (*r).clone()).collect();
+    check_licenses(&records, policy)?;
+    let layout = PrefixLayout {
+        prefix: prefix.to_path_buf(),
+        windows: subdir.starts_with("win-"),
+        python_mm: None,
+        standalone: true,
+    };
+    let allow = |u: &str| policy.allows_native_download(u);
+    for r in &records {
+        let guard: Option<&dyn Fn(&str) -> bool> = policy.locked_mirror().then_some(&allow);
+        let archive = condalink::fetch(r, guard)?;
+        condalink::link(r, &archive, &layout)?;
+    }
+    // The wheels are installed next, into an empty site-packages: a Python
+    // package already there would pass for the locked one.
+    let site = prefix.join("Lib").join("site-packages");
+    if let Some(entry) = fs::read_dir(&site).ok().and_then(|mut d| d.next()) {
+        bail!(
+            "a native package brings {} into site-packages; take Python packages from the index instead",
+            entry?.file_name().to_string_lossy()
+        );
+    }
+    Ok(records.len())
+}
+
+/// Whether the lock, for `subdir`, satisfies what the project declares
+/// (`native-python = false`: without a Python) and what its own packages need
+/// and allow beside them.
+pub fn lock_covers(project: &Project, subdir: &str) -> bool {
+    let project = owner(project);
+    let Ok(Some(lock)) = NativeLock::read(project.venv_root()) else {
+        return false;
+    };
+    let locked = lock.for_subdir(subdir);
+    let declared = project.native_dependencies();
+    let mut needed = declared
+        .iter()
+        .chain(locked.iter().flat_map(|r| r.depends.iter()));
+    let mut bounds = locked.iter().flat_map(|r| r.constrains.iter());
+    lock.python_series(subdir).is_none()
+        // A `constrains` entry bounds a package only where it is present.
+        && bounds.all(|s| {
+            MatchSpec::parse(s)
+                .is_ok_and(|s| locked.iter().all(|r| r.name != s.name || s.matches(r)))
+        })
+        && needed.all(|s| {
+            MatchSpec::parse(s).is_ok_and(|s| {
+                // What the target machine provides is not for the lock to say.
+                s.name.starts_with("__") || locked.iter().any(|r| s.matches(r))
+            })
+        })
 }
 
 /// The venv face of the prefix: `pyvenv.cfg` pointing at its own Python,

@@ -1789,7 +1789,8 @@ impl Project {
     }
 
     /// `[tool.vivar] native-dependencies`: conda match specs by package
-    /// name (`{ gdal = "*", cuda-toolkit = "12.*" }`), as written.
+    /// name (`{ gdal = "*", cuda-toolkit = "12.*" }`), as written. A value
+    /// that is no string gives a spec that does not parse, not a wildcard.
     pub fn native_dependencies(&self) -> Vec<String> {
         let table = self
             .doc
@@ -1803,7 +1804,9 @@ impl Project {
         table
             .iter()
             .map(|(name, v)| {
-                let spec = v.as_str().unwrap_or("*").trim();
+                let Some(spec) = v.as_str().map(str::trim) else {
+                    return format!("{} ={}", name.to_lowercase(), v.to_string().trim());
+                };
                 if spec.is_empty() || spec == "*" {
                     name.to_lowercase()
                 } else {
@@ -1833,6 +1836,59 @@ impl Project {
         } else {
             list
         }
+    }
+
+    /// `[tool.vivar] native-python`: whether the native packages bring their
+    /// own Python (the default). `false` locks them without one, for
+    /// `pack --standalone` to lay over the standalone interpreter.
+    pub fn native_python(&self) -> bool {
+        self.doc
+            .get("tool")
+            .and_then(|t| t.get("vivar"))
+            .and_then(|v| v.get("native-python"))
+            .and_then(Item::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// `[tool.vivar] standalone-replaces`: packages whose files win over the
+    /// same files of others in a `pack --standalone` folder, in this order.
+    pub fn standalone_replaces(&self) -> Vec<String> {
+        self.doc
+            .get("tool")
+            .and_then(|t| t.get("vivar"))
+            .and_then(|v| v.get("standalone-replaces"))
+            .and_then(Item::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str()).map(normalize).collect())
+            .unwrap_or_default()
+    }
+
+    /// `[tool.vivar.standalone-env]`: variables the Python of a
+    /// `pack --standalone` folder sets for itself and what it starts;
+    /// `{root}` stands for the folder.
+    pub fn standalone_env(&self) -> Result<Vec<(String, String)>> {
+        let Some(table) = self
+            .doc
+            .get("tool")
+            .and_then(|t| t.get("vivar"))
+            .and_then(|v| v.get("standalone-env"))
+        else {
+            return Ok(Vec::new());
+        };
+        let table = table
+            .as_table_like()
+            .ok_or_else(|| anyhow!("[tool.vivar.standalone-env] must be a table"))?;
+        table
+            .iter()
+            .map(|(name, v)| {
+                let text = v.as_str().ok_or_else(|| {
+                    anyhow!("{name} in [tool.vivar.standalone-env] must be a string")
+                })?;
+                if name.is_empty() || name.contains(['=', '\0']) || text.contains('\0') {
+                    bail!("invalid variable {name:?} in [tool.vivar.standalone-env]");
+                }
+                Ok((name.to_owned(), text.to_owned()))
+            })
+            .collect()
     }
 
     /// `[tool.vivar] platforms` the native lock covers, this machine when unset.
